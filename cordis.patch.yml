@@ -1,4 +1,0 @@
-# agent-console 服务端插件：注册 /api/agent-console/* 路由
-- insert:
-    - id: agent-console
-      name: agent-console
