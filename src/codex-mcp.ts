@@ -6,9 +6,9 @@ import { z } from "zod";
 import type { TextContent, ImageContent } from "@modelcontextprotocol/sdk/types.js";
 import { loadFoxhisCredentials } from "./credential-store";
 import { createFoxhisWebAdapter } from "./foxhis-workitems";
-import { createFoxhisInterfaceCatalog } from "./interface-catalog";
+import { createFoxhisInterfaceCatalog, resolveSlimInterface } from "./interface-catalog";
 
-const server = new McpServer({ name: "workmate", version: "0.1.0" });
+const server = new McpServer({ name: "workmate", version: "0.1.13" });
 const workitemId = z.string().regex(/^\d{1,20}$/).describe("数字工单号，不含 #");
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const annotations = { readOnlyHint: true, openWorldHint: true };
@@ -28,7 +28,8 @@ function readCredentials(): Credentials {
     };
   }
 
-  const saved = loadFoxhisCredentials(join(homedir(), ".workmate", "foxhis-credentials.json"));
+  const saved = loadFoxhisCredentials(join(homedir(), ".workmate", "board-credentials.json"))
+    ?? loadFoxhisCredentials(join(homedir(), ".workmate", "foxhis-credentials.json"));
   if (saved) return saved;
   throw new Error("请先用同一 Windows 用户在 WorkMate 中保存 Foxhis 登录，或为 MCP 进程设置 FOXHIS_USERNAME 和 FOXHIS_PASSWORD。");
 }
@@ -93,10 +94,20 @@ server.registerTool("get_workitem_image", {
 }, attachmentImage));
 
 server.registerTool("find_interface", {
-  description: "按接口 ID、路径或名称检索 Foxhis 接口目录，返回版本、请求和响应字段及原始来源。",
-  inputSchema: { query: z.string().trim().min(1).max(200) },
+  description: "查询 Foxhis 接口字段与原始链接。SLIM 用 scope=slim、调用版本 version，优先传接口编号 id，也可传 method 核对命名空间。",
+  inputSchema: {
+    query: z.string().trim().min(1).max(200).optional(),
+    scope: z.enum(["slim"]).optional(),
+    id: z.string().trim().min(1).max(80).optional(),
+    method: z.string().trim().min(1).max(200).optional(),
+    version: z.string().trim().min(1).max(80).optional(),
+  },
   annotations,
-}, ({ query }) => readFoxhis(async ({ catalog }) => ({ query, definitions: await catalog.find(query) })));
+}, ({ query, scope, id, method, version }) => readFoxhis(async ({ catalog }) => {
+  if (scope === "slim") return resolveSlimInterface(catalog, { id, method, version });
+  if (!query) throw new Error("请输入查询词；SLIM 接口核验请使用 scope=slim。");
+  return { query, definitions: await catalog.find(query) };
+}));
 
 server.connect(new StdioServerTransport()).catch((error: unknown) => {
   console.error("WorkMate MCP failed to start", error);

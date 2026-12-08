@@ -95,6 +95,25 @@ export function createFoxhisWebAdapter(config) {
 
   return {
     name: "foxhis-web",
+    async listIssueStatuses(): Promise<string[]> {
+      try {
+        const payload = JSON.parse(await getHtml("/issue_statuses.json"));
+        const names = Array.isArray(payload.issue_statuses)
+          ? payload.issue_statuses.map(status => status?.name)
+          : [];
+        const statuses = distinctStatusNames(names);
+        if (statuses.length) return statuses;
+      } catch {
+        // Some Foxhis installations only expose status metadata on the issues page.
+      }
+      const html = await getHtml("/issues?set_filter=1&per_page=1");
+      const source = /\bavailableFilters\s*=\s*(\{[^\r\n]*\})\s*;/.exec(html)?.[1];
+      if (!source) throw new Error("Foxhis 状态目录不可用");
+      const values = JSON.parse(source).status_id?.values;
+      const statuses = distinctStatusNames(Array.isArray(values) ? values.map(value => value?.[0]) : []);
+      if (!statuses.length) throw new Error("Foxhis 状态目录不可用");
+      return statuses;
+    },
     async listAssigned() {
       const accountHtml = await getHtml("/my/account");
       const assigneeId = readCurrentUserId(accountHtml) ?? "me";
@@ -114,6 +133,7 @@ export function createFoxhisWebAdapter(config) {
     async getContext(taskId) {
       const html = await getHtml(`/issues/${encodeURIComponent(taskId)}`);
       const summary = summaries.get(taskId);
+      const author = /<p\b[^>]*\bclass=(["'])author\1[^>]*>([\s\S]*?)<\/p>/i.exec(html)?.[2] ?? "";
       return {
         id: taskId,
         title: readIssueTitle(html) || summary?.title || `FoxHIS 工单 #${taskId}`,
@@ -122,11 +142,54 @@ export function createFoxhisWebAdapter(config) {
         assignee: username,
         projects: summary?.projects ?? readProjects(html),
         parent: summary ? undefined : readParentId(html),
+        creator: readUserLink(author) || summary?.creator,
+        createdAt: readActivityTime(author),
         comments: readHistoryComments(html),
         attachments: readAttachments(html, baseUrl),
         linkedDocs: [],
         acceptanceCriteria: [],
       };
+    },
+    async submitIssueResult(taskId: string, dueDate: string, notes: string) {
+      const issuePath = `/issues/${encodeURIComponent(taskId)}`;
+      const page = await getHtml(issuePath + "/edit");
+      const edit = [...page.matchAll(/<form\b[^>]*>([\s\S]*?)<\/form>/gi)]
+        .find(form => readAttribute(form[0].slice(0, form[0].indexOf(">")), "id") === "issue-form")?.[1];
+      const csrf = edit && readInputValue(edit, "authenticity_token");
+      const method = edit && readInputValue(edit, "_method");
+      if (!edit || !csrf || !method || !/^(?:patch|put)$/i.test(method)) {
+        throw new Error("Foxhis 没有提供可提交的工单编辑表单，请检查编辑权限。");
+      }
+      const form = new FormData();
+      for (const [name, value] of Object.entries({
+        _method: method,
+        authenticity_token: csrf,
+        "issue[due_date]": dueDate,
+        "issue[estimated_hours]": "1",
+        "issue[done_ratio]": "100",
+      })) form.set(name, value);
+      if (notes) form.set("issue[notes]", notes);
+      const lockVersion = readInputValue(edit, "issue\\[lock_version\\]");
+      if (lockVersion !== undefined) form.set("issue[lock_version]", lockVersion);
+      let response: Response;
+      try {
+        response = await request(issuePath, {
+          method: "POST",
+          headers: { Origin: baseUrl.origin },
+          body: form,
+        });
+      } catch {
+        throw new Error("Foxhis 未返回提交结果。请先打开原工单核对，避免重复提交。");
+      }
+      if (isFoxhisSessionExpired(response)) throw new Error("Foxhis 登录会话已失效，请重新连接后再操作。");
+      const location = response.headers.get("location");
+      if (response.status >= 300 && response.status < 400 && location) {
+        const url = new URL(location, baseUrl);
+        if (url.origin === baseUrl.origin && url.pathname === issuePath) return;
+      }
+      const details = readDivByClass(await response.text(), "errorExplanation");
+      throw new Error(details ? `Foxhis 拒绝提交：${toText(details).slice(0, 500)}`
+        : `Foxhis 未确认更新（HTTP ${response.status}），请打开原工单核对。`);
     },
     async downloadAttachment(attachmentUrl, maxBytes?: number) {
       const url = new URL(attachmentUrl, baseUrl);
@@ -211,6 +274,10 @@ function readIssuePageCount(html) {
   return Math.max(1, Math.ceil(Number(total) / PAGE_SIZE));
 }
 
+function distinctStatusNames(values: unknown[]): string[] {
+  return [...new Set(values.flatMap(value => typeof value === "string" && value.trim() ? [value.trim()] : []))];
+}
+
 function parseIssueRows(html, assignee) {
   const tasks = [];
   const rows = /<tr\b[^>]*\bid=(['"])issue-(\d+)\1[^>]*>([\s\S]*?)<\/tr>/gi;
@@ -226,6 +293,8 @@ function parseIssueRows(html, assignee) {
       assignee,
       priority: "medium",
       projects: compact([readCell(row, "project")]),
+      projectId: /href=["']\/projects\/([^/"'?#]+)/i.exec(row)?.[1],
+      creator: readCell(row, "author") || undefined,
       updatedAt: readCell(row, "updated_on"),
     });
   }
@@ -250,7 +319,10 @@ function readDivByClass(html, className) {
   const escaped = className.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const opening = new RegExp(`<div\\b[^>]*class=(['"])[^'"]*\\b${escaped}\\b[^'"]*\\1[^>]*>`, "i").exec(html);
   if (!opening || opening.index === undefined) return undefined;
-  const contentStart = opening.index + opening[0].length;
+  return readDivContents(html, opening.index + opening[0].length);
+}
+
+function readDivContents(html: string, contentStart: number) {
   const tags = /<\/?div\b[^>]*>/gi;
   tags.lastIndex = contentStart;
   let depth = 1;
@@ -294,20 +366,38 @@ function readAttachmentPath(pathname) {
   return { id, name: decodeURIComponent(parts.slice(idIndex + 1).join("/")), download };
 }
 
+function readUserLink(html: string): string {
+  const link = /<a\b[^>]*\bhref=(["'])(?:https?:\/\/[^/"']+)?\/users\/\d+(?:[?#][^"']*)?\1[^>]*>([\s\S]*?)<\/a>/i.exec(html);
+  return toText(link?.[2] ?? "");
+}
+
+function readActivityTime(html: string): string | undefined {
+  const time = /<time\b[^>]*\bdatetime=(["'])([^"']+)\1/i.exec(html)?.[2];
+  if (time) return decodeHtml(time);
+  for (const link of html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi)) {
+    const title = /\btitle=(["'])(.*?)\1/i.exec(link[1])?.[2];
+    if (title && /\d{4}[-/.]\d{1,2}[-/.]\d{1,2}/.test(title)) return decodeHtml(title);
+    const label = toText(link[2]);
+    if (/(?:之前|前|ago)$/i.test(label)) return label;
+  }
+  return undefined;
+}
+
 function readHistoryComments(html) {
-  const starts = Array.from(html.matchAll(/<div\b(?=[^>]*\bclass=(['"])[^'"]*\bjournal\b[^'"]*\1)[^>]*>/gi));
+  const starts = html.matchAll(/<div\b[^>]*\bclass=(['"])([^'"]*)\1[^>]*>/gi);
   const comments = [];
-  for (let i = 0; i < starts.length; i += 1) {
-    const from = starts[i].index ?? 0;
-    const to = i + 1 < starts.length ? (starts[i + 1].index ?? html.length) : html.length;
-    const journal = html.slice(from, to);
-    const author = /<a\b[^>]*\bclass=(['"])[^'"]*\buser\b[^'"]*\1[^>]*>([\s\S]*?)<\/a>/i.exec(journal)?.[2];
-    const note = /<div\b[^>]*\bclass=(['"])[^'"]*\bwiki\b[^'"]*\1[^>]*>([\s\S]*?)(?=<\/div>\s*(?:<div\b|<ul\b|<p\b|<\/div>))/i.exec(journal)?.[2];
+  for (const opening of starts) {
+    if (!opening[2].split(/\s+/).includes("journal")) continue;
+    const journal = readDivContents(html, opening.index + opening[0].length);
+    if (!journal) continue;
+    const heading = /<h[34]\b[^>]*>([\s\S]*?)<\/h[34]>/i.exec(journal)?.[1] ?? "";
+    const author = readUserLink(heading);
+    const note = readDivByClass(journal, "wiki");
     const details = /<ul\b[^>]*\bclass=(['"])[^'"]*\bdetails\b[^'"]*\1[^>]*>([\s\S]*?)<\/ul>/i.exec(journal)?.[2];
-    const content = [toText(note ?? ""), toText(details ?? "")].filter(Boolean).join("\n");
+    const changes = [...(details ?? "").matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)].map(match => toText(match[1]));
+    const content = [toText(note ?? ""), ...(changes.length ? changes : [toText(details ?? "")])].filter(Boolean).join("\n");
     if (!content) continue;
-    const time = /<time\b[^>]*\bdatetime=(['"])([^'"]+)\1/i.exec(journal)?.[2];
-    comments.push({ author: toText(author ?? "") || "FoxHIS 记录", content, createdAt: time });
+    comments.push({ author: author || "Foxhis 记录", content, createdAt: readActivityTime(heading) });
   }
   return comments;
 }
@@ -328,6 +418,12 @@ function readInputValue(html, name) {
     return value ? decodeHtml(value) : undefined;
   }
 }
+
+function readAttribute(tag: string, name: string) {
+  const value = new RegExp(`(?:^|\\s)${name}\\s*=\\s*(['"])(.*?)\\1`, "i").exec(tag)?.[2];
+  return value === undefined ? undefined : decodeHtml(value);
+}
+
 
 function toText(value) {
   return decodeHtml(

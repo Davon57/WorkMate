@@ -14,6 +14,8 @@ const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwM
 const origin = "https://fixture.example";
 const fixture = `
 const logins = new Map();
+let statusRequests = 0;
+let editRequests = 0;
 globalThis.fetch = async (input, init) => {
   const url = new URL(input);
   if (url.origin !== "${origin}") throw new Error("Unexpected origin");
@@ -34,14 +36,28 @@ globalThis.fetch = async (input, init) => {
   }
   if (session !== "session=1" && session !== "session=2") return new Response(null, { status: 401 });
   switch (url.pathname) {
+    case "/issues/1234/edit": {
+      const current = editRequests++ === 0 ? "1" : "2";
+      return new Response('<form id="issue-form" action="/issues/1234" method="post"><input name="_method" value="patch"><input name="authenticity_token" value="issue-token"><input name="issue[lock_version]" value="4"><select name="issue[status_id]"><option value="1">新建</option><option value="2">打开</option><option value="8">已解决</option></select></form>'.replace('<option value="' + current, '<option selected="selected" value="' + current));
+    }
     case "/my/account": return new Response('<div id="loggedas"><a href="/users/7">fixture</a></div>');
-    case "/issues": return new Response('<tr id="issue-1234"><td class="subject">Fixture ticket</td></tr>');
-    case "/issues/1234": return new Response('<div class="subject"><h3>Fixture ticket</h3></div><div class="description"><div class="wiki">Investigate API123.</div></div><a href="/attachments/1/screenshot.png">Screenshot</a><a href="/attachments/2/large.png">Large</a><a href="/attachments/3/fake.png">Invalid</a>');
+    case "/issue_statuses.json": return statusRequests++ ? new Response(null, { status: 404 }) : Response.json({ issue_statuses: [{ name: "新建" }, { name: "待验证" }, { name: "已关闭" }] });
+    case "/issues": return url.searchParams.get("per_page") === "1" ? new Response('<script>var availableFilters = {"status_id":{"values":[["新建","1"],["待验证","2"],["已关闭","3"]]}};</script>') : new Response('<tr id="issue-1234"><td class="project"><a href="/projects/front">前台</a></td><td class="status">待验证</td><td class="subject">Fixture ticket</td></tr>');
+    case "/issues/1234": {
+      if (init.method === "POST") {
+        const fields = Object.fromEntries(new URLSearchParams(init.body));
+        const today = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format(new Date());
+        const expected = { _method: "patch", authenticity_token: "issue-token", "issue[due_date]": today, "issue[estimated_hours]": "1", "issue[done_ratio]": "100", ...(editRequests === 1 ? { "issue[notes]": "已完成验证。" } : {}), "issue[lock_version]": "4" };
+        if (JSON.stringify(fields) !== JSON.stringify(expected)) throw new Error("Unexpected issue update fields");
+        return new Response(null, { status: 302, headers: { location: "/issues/1234" } });
+      }
+      return new Response('<div class="subject"><h3>Fixture ticket</h3></div><p class="author">由 <a href="/users/7">创建人样例</a> 在 <a title="2026-11-26 10:30">4 天之前</a> 添加。</p><div class="journal"><h4>由 <a href="/users/8">更新人样例</a> 更新于 <a title="2026-11-29 12:00">一天之前</a></h4><ul class="details"><li>完成度变为 100</li><li>预期时间变为 0.5 小时</li></ul></div><div class="description"><div class="wiki">Investigate API123.</div></div><a href="/attachments/1/screenshot.png">Screenshot</a><a href="/attachments/2/large.png">Large</a><a href="/attachments/3/fake.png">Invalid</a>');
+    }
     case "/attachments/1/screenshot.png": return new Response(Buffer.from("${png}", "base64"), { headers: { "content-type": "image/png" } });
     case "/attachments/2/large.png": return new Response(new Uint8Array(2 * 1024 * 1024 + 1), { headers: { "content-type": "image/png" } });
     case "/attachments/3/fake.png": return new Response("<html>Not an image</html>", { headers: { "content-type": "image/png" } });
     case "/search": return new Response('<a href="/issues/4321">XOP函数 API123</a>');
-    case "/issues/4321": return new Response('<h2>XOP函数</h2><td class="status">新建</td><div class="description"><h3>ID</h3><p>API123</p><h3>名称</h3><p>Fixture API</p><h3>版本</h3><p>1.0</p></div>');
+    case "/issues/4321": return new Response('<h1>XMS-XOP</h1><h2>XOP函数</h2><td class="status">新建</td><div class="description"><h3>ID</h3><p>API123</p><h3>名称</h3><p>xmsopen.accounts.getFeeCode</p><h3>版本</h3><p>1.0</p></div>');
     default: return new Response(null, { status: 404 });
   }
 };
@@ -79,6 +95,14 @@ test("WorkMate MCP reads work items, interface definitions and bounded ticket im
   assert.equal(duplicate.description, description);
   assert.equal(description, "Investigate API123.");
   assert.equal((await json("find_interface", { query: "API123" })).definitions[0].id, "API123");
+  const verified = await json("find_interface", { scope: "slim", id: "API123", method: "xmsopen.accounts.xopgetfeecode", version: "1.0" });
+  assert.equal(verified.status, "matched");
+  assert.equal(verified.definitions[0].url, origin + "/issues/4321");
+  const byName = await json("find_interface", { scope: "slim", method: "xmsopen.accounts.xopgetfeecode", version: "2.0" });
+  assert.equal(byName.query, "getfeecode");
+  assert.equal(byName.status, "version_mismatch");
+  assert.equal(byName.definitions.length, 0);
+  assert.equal(byName.candidates[0].version, "1.0");
 
   const getImage = (attachmentUrl) => call("get_workitem_image", { id, attachmentUrl });
   const imageUrl = origin + "/attachments/1/screenshot.png";
@@ -110,16 +134,23 @@ test("local board loads ticket details and shows Codex analysis from a click req
         const modify = "const fs=require('node:fs'); let prompt=''; process.stdin.on('data',c=>prompt+=c); process.stdin.on('end',()=>{if(!prompt.includes('只加反馈')) process.exit(9); fs.writeFileSync('sample.txt',prompt.includes('模拟失败')?'Partial change':'Changed'); if(prompt.includes('模拟失败')) process.exit(7); console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'修改 sample.txt。测试通过。'}}));});";
         return spawn(process.execPath, ["-e", modify], options);
       }
-      if (!args.includes("read-only")) throw new Error("Analysis must be read-only");
+      if (!args.includes("read-only") || !args.some(arg => arg.startsWith("mcp_servers.workmate_board.command="))) throw new Error("Expected read-only analysis and WorkMate MCP");
+      if (args.includes("resume") && !args.includes("12345678-1234-4123-8123-123456789abc")) throw new Error("Expected original thread");
       const program = String.raw\`
         let data = "";
         const event = (type, item) => console.log(JSON.stringify({ type, item }));
         process.stdin.on("data", chunk => data += chunk);
         process.stdin.on("end", () => {
-          if (!data.includes("Fixture ticket") || !data.includes("Fixture API")) process.exit(2);
-          if (!data.includes("唯一首要结论") || !data.includes("最多给两次验证")) process.exit(3);
+          if (data.startsWith("这个系统参数是什么意思？")) {
+            if (data.includes("Fixture ticket") || !data.includes("保持只读")) process.exit(2);
+            event("item.completed", { type: "agent_message", text: "参数说明。<script>alert(1)</script>" });
+            return;
+          }
+          if (!data.includes("Fixture ticket") || data.includes("catalog")) process.exit(2);
+          if (!data.includes("最终发送的") || !data.includes("get_workitem_image")) process.exit(3);
           console.log(JSON.stringify({ type: "thread.started", thread_id: "12345678-1234-4123-8123-123456789abc" }));
-          event("turn.started");
+          console.log(JSON.stringify({ type: "turn.started", model: "test-runtime-model" }));
+          event("item.started", { type: "mcp_tool_call", tool: "find_interface" });
           event("item.started", { type: "command_execution" });
           event("item.completed", { type: "command_execution" });
           event("item.completed", {
@@ -164,10 +195,28 @@ test("local board loads ticket details and shows Codex analysis from a click req
     return result;
   }
   assert.equal((await route("items", {}, "https://unrelated.example")).status, 403);
-  const { items } = await request("login", { baseUrl: origin, username: "fixture", password: "fixture" });
+  const { items, site } = await request("login", { baseUrl: origin, username: "fixture", password: "fixture" });
+  assert.equal(site, origin);
+  assert.equal((await request("items", {})).site, origin);
+  const binding = await request("repository", { repository });
+  assert.equal((await route("repository", { repository: join(repository, "missing") })).status, 400);
+  assert.deepEqual((await request("statuses", {})).statuses, ["新建", "待验证", "已关闭"]);
+  assert.deepEqual((await request("statuses", {})).statuses, ["新建", "待验证", "已关闭"]);
+  assert.equal(items[0].projectId, "front");
+  assert.equal(items[0].status, "待验证");
+  assert.equal(items[0].progress, "待分析");
   const id = items[0].id;
   const issue = await request("detail", { id });
+  const dueDate = new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai", dateStyle: "short" }).format(new Date());
+  const resolution = { id, dueDate, notes: "已完成验证。" };
+  assert.equal((await route("resolve", resolution)).status, 400);
+  assert.equal((await route("resolve", { ...resolution, dueDate: "2000-01-01", confirmed: true })).status, 409);
+  assert.deepEqual(await request("resolve", { ...resolution, confirmed: true }), { saved: true });
+  assert.deepEqual(await request("resolve", { id, dueDate, notes: "  ", confirmed: true }), { saved: true });
   assert.equal(issue.site, origin);
+  assert.equal(issue.creator, "创建人样例");
+  assert.equal(issue.createdAt, "2026-11-26 10:30");
+  assert.deepEqual(issue.comments, [{ author: "更新人样例", createdAt: "2026-11-29 12:00", content: "完成度变为 100\n预期时间变为 0.5 小时" }]);
   assert.equal(issue.report, undefined);
   const { image } = await request("image", { id, attachmentUrl: issue.attachments[0].url });
   assert.equal(image, "data:image/png;base64," + png);
@@ -177,9 +226,12 @@ test("local board loads ticket details and shows Codex analysis from a click req
   const events = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(events[0].message, "正在定位 Git 仓库");
   assert.ok(events.some(event => event.message === "已完成 1 次仓库检查"));
-  assert.ok(events.some(event => event.type === "repository" && /^[A-Za-z]:[\\/]|^\//.test(event.path)));
+  assert.equal(events.find(event => event.type === "repository")?.path, binding.path);
   const result = events.at(-1);
   assert.equal(result.type, "result");
+  assert.equal(result.model, "test-runtime-model");
+  assert.ok(result.timeline.some(step => step.message === "核对 Foxhis 接口清单"));
+  assert.ok(result.durationMs >= result.timeline.at(-1).elapsedMs);
   assert.match(result.html, /<h2>Fixture Codex analysis<\/h2>/);
   assert.match(result.html, /<table>/);
   assert.match(result.html, /<strong>完成<\/strong>/);
@@ -187,24 +239,38 @@ test("local board loads ticket details and shows Codex analysis from a click req
   assert.doesNotMatch(result.html, /<script|javascript:/);
   assert.equal((await readdir(reportsDirectory)).filter(file => file.endsWith(".json")).length, 1);
   const reopened = await request("detail", { id });
+  assert.equal(reopened.progress, "已有分析");
   assert.equal(reopened.report.html, result.html);
+  assert.equal(reopened.report.model, result.model);
+  assert.deepEqual(reopened.report.timeline, result.timeline);
   assert.equal(reopened.report.repository, result.repository);
   assert.equal(reopened.report.completedAt, result.completedAt);
   assert.equal(reopened.report.threadId, "12345678-1234-4123-8123-123456789abc");
+  const followUp = await route("follow-up", { id, reportCompletedAt: result.completedAt, question: "这个系统参数是什么意思？" });
+  const answer = (await followUp.text()).trim().split("\n").map(line => JSON.parse(line)).at(-1);
+  assert.equal(answer.type, "result");
+  assert.equal(answer.threadId, reopened.report.threadId);
+  assert.equal(answer.completedAt, result.completedAt);
+  assert.equal(answer.questions[0].question, "这个系统参数是什么意思？");
+  assert.match(answer.questions[0].html, /参数说明/);
+  assert.doesNotMatch(answer.questions[0].html, /<script/);
+  assert.deepEqual((await request("detail", { id })).report.questions, answer.questions);
   const confirmation = { id, reportCompletedAt: result.completedAt, requirements: "只加反馈" };
   assert.equal((await route("modify", confirmation)).status, 409);
-  const edits = await route("modify", { ...confirmation, confirmed: true });
+  const edits = await route("modify", { ...confirmation, repository: binding.path, confirmed: true });
   const modification = (await edits.text()).trim().split("\n").map(line => JSON.parse(line)).at(-1).modifications[0];
   assert.equal(modification.status, "completed");
   assert.deepEqual(modification.files, ["sample.txt"]);
   assert.equal(modification.requirements, "只加反馈");
   assert.equal(modification.threadId, reopened.report.threadId);
   assert.match(modification.html, /测试通过/);
+  assert.equal((await request("items", {})).items[0].progress, "有修改记录");
   const failed = await route("modify", { ...confirmation, confirmed: true, requirements: "只加反馈，模拟失败" });
   await failed.text();
   const history = (await request("detail", { id })).modifications;
   assert.deepEqual(history.map(entry => entry.status), ["failed", "completed"]);
   assert.deepEqual(history[0].files, ["sample.txt"]);
+  assert.equal((await request("items", {})).items[0].progress, "修改失败");
   await request("login", { baseUrl: origin, username: "someone-else", password: "fixture" });
   assert.equal((await request("detail", { id })).report, undefined);
 });

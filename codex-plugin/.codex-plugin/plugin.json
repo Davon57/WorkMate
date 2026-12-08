@@ -1,6 +1,6 @@
 {
   "name": "workmate",
-  "version": "0.1.0",
+  "version": "0.1.13",
   "description": "Analyze Foxhis work items against the current repository and verify interface contracts.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",

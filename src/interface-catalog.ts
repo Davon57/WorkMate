@@ -18,6 +18,7 @@ export interface InterfaceField {
 export interface InterfaceDefinition {
   source: string
   issueId: string
+  project?: string
   status: string
   id: string
   name: string
@@ -30,7 +31,7 @@ export interface InterfaceDefinition {
 }
 
 export interface InterfaceCatalog {
-  find(query: string): Promise<InterfaceDefinition[]>
+  find(query: string, options?: { includeAllStatuses?: boolean }): Promise<InterfaceDefinition[]>
 }
 
 export interface FoxhisCatalogConfig {
@@ -91,7 +92,7 @@ export function createFoxhisInterfaceCatalog(config: FoxhisCatalogConfig): Inter
   }
 
   return {
-    async find(query: string): Promise<InterfaceDefinition[]> {
+    async find(query: string, options?: { includeAllStatuses?: boolean }): Promise<InterfaceDefinition[]> {
       const normalized = query.trim()
       if (!normalized) return []
       const params = new URLSearchParams({ q: normalized, scope: '', all_words: '1' })
@@ -102,7 +103,7 @@ export function createFoxhisInterfaceCatalog(config: FoxhisCatalogConfig): Inter
         return parseFoxhisInterfaceDefinition(html, baseUrl, issueId)
       }))
       // “新建”状态的 XOP 函数是接口清单；关闭的业务任务不能作为契约。
-      return definitions.filter((item): item is InterfaceDefinition => Boolean(item) && item.status === '新建')
+      return definitions.filter((item): item is InterfaceDefinition => Boolean(item) && (options?.includeAllStatuses || item.status === '新建'))
     },
   }
 }
@@ -131,6 +132,7 @@ export function parseFoxhisInterfaceDefinition(html: string, baseUrl: URL, issue
   return {
     source: 'foxhis-xop',
     issueId,
+    project: readCatalogProject(html),
     status,
     id,
     name,
@@ -141,6 +143,46 @@ export function parseFoxhisInterfaceDefinition(html: string, baseUrl: URL, issue
     responseFields: readFieldsAfterHeading(descriptionHtml, '响应结果'),
     url: new URL(`/issues/${issueId}`, baseUrl).toString(),
   }
+}
+
+function readCatalogProject(html: string): string | undefined {
+  const current = /\b(?:id|class)=(['"])(?:project[-_]jump[-_]box[-_]current|current-project)\1[^>]*>([\s\S]*?)<\/(?:a|span|div)>/i.exec(html)?.[2];
+  const header = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html)?.[1];
+  const names = [current, header].filter((value): value is string => Boolean(value)).map(toText);
+  return names.flatMap(name => slimProjects.filter(project => name.toLowerCase().replace(/\s/g, "").endsWith(project.toLowerCase().replace(/\s/g, ""))))[0] ?? names[0];
+}
+
+const slimProjects = ["XMS-XOP", "XMS-SLIM", "MXOP移动开放平台"];
+function normalizeMethod(method: string): string {
+  const parts = method.trim().toLowerCase().split(".");
+  const last = parts.pop() ?? "";
+  return [...parts, last.replace(/^xop(?=.)/, "")].join(".");
+}
+
+export async function resolveSlimInterface(catalog: InterfaceCatalog, input: { id?: string; method?: string; version?: string }) {
+  const normalized = input.method ? normalizeMethod(input.method) : undefined;
+  const query = input.id || normalized?.split(".").at(-1);
+  if (!query) throw new Error("请提供接口编号或方法名");
+  const selectCandidates = (found: InterfaceDefinition[]) => found.filter(item => item.project && slimProjects.includes(item.project) && (
+    input.id ? item.id.toLowerCase() === input.id.toLowerCase()
+      : normalized?.includes(".") ? normalizeMethod(item.name) === normalized
+      : normalizeMethod(item.name).split(".").at(-1) === normalized
+  ));
+  const searched = [query];
+  let candidates = selectCandidates(await catalog.find(query, { includeAllStatuses: true }));
+  if (!input.id && normalized?.includes(".") && !candidates.some(item => !input.version || item.version === input.version)) {
+    searched.push(normalized);
+    const additional = selectCandidates(await catalog.find(normalized, { includeAllStatuses: true }));
+    candidates = [...new Map([...candidates, ...additional].map(item => [item.issueId, item])).values()];
+  }
+  const versionMatches = input.version ? candidates.filter(item => item.version === input.version) : [];
+  const scopedMatches = input.method?.includes(".")
+    ? versionMatches.filter(item => normalizeMethod(item.name) === normalized)
+    : versionMatches;
+  const status = !candidates.length ? "not_found" : !input.version ? "version_unknown"
+    : !versionMatches.length ? "version_mismatch" : !scopedMatches.length ? "method_mismatch"
+    : scopedMatches.length > 1 ? "ambiguous" : "matched";
+  return { query, searched, status, definitions: status === "matched" ? scopedMatches : [], candidates };
 }
 
 export function extractInterfaceQueries(text: string): string[] {
