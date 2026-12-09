@@ -1,5 +1,6 @@
 import json
 import subprocess
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -20,6 +21,26 @@ THREAD = "12345678-1234-4123-8123-123456789abc"
 def decode(response):
     assert response.status_code == 200, response.text
     return [json.loads(line) for line in response.text.splitlines()]
+
+
+class MemoryReports:
+    def __init__(self):
+        self.records = {}
+
+    def read(self, session, identifier, history=False):
+        key = session.site, session.username, identifier, history
+        return deepcopy(self.records.get(key, [] if history else None))
+
+    def write(self, session, identifier, payload, history=False):
+        key = session.site, session.username, identifier, history
+        self.records[key] = deepcopy(payload)
+
+
+def test_startup_requires_mysql_configuration(monkeypatch):
+    monkeypatch.delenv("WORKMATE_DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="WORKMATE_DATABASE_URL"):
+        with TestClient(create_app()):
+            pass
 
 
 @pytest.fixture
@@ -90,7 +111,8 @@ def workmate(tmp_path):
                 raise RuntimeError("模拟失败")
         return {"threadId": THREAD, "markdown": "**检查完成**", "model": "fixture"}
 
-    app = create_app(tmp_path / "reports", lambda *args: Foxhis(*args, transport=httpx.MockTransport(upstream)), codex)
+    app = create_app(lambda *args: Foxhis(*args, transport=httpx.MockTransport(upstream)),
+                     codex, report_store=MemoryReports())
     with TestClient(app) as client:
         yield client, repository, state
 

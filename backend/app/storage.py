@@ -2,7 +2,6 @@ import hashlib
 import json
 import os
 import subprocess
-import tempfile
 from pathlib import Path
 
 import keyring
@@ -18,38 +17,9 @@ def data_directory():
     return Path("D:/WorkMate/reports") if os.name == "nt" else Path.home() / ".workmate/board-reports"
 
 
-class Reports:
-    def __init__(self, directory):
-        self.directory = directory
-
-    def path(self, session, identifier, history=False):
-        key = json.dumps([session.site, session.username, identifier], ensure_ascii=False, separators=(",", ":"))
-        name = hashlib.sha256(key.encode()).hexdigest() + ".json"
-        return self.directory / (name + ".changes" if history else name)
-
-    def read(self, session, identifier, history=False):
-        try:
-            return json.loads(self.path(session, identifier, history).read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return [] if history else None
-
-    def write(self, session, identifier, payload, history=False):
-        path = self.path(session, identifier, history)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as temporary:
-            name = temporary.name
-            try:
-                json.dump(payload, temporary, ensure_ascii=False)
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            except BaseException:
-                temporary.close()
-                Path(name).unlink(missing_ok=True)
-                raise
-        try:
-            os.replace(name, path)
-        finally:
-            Path(name).unlink(missing_ok=True)
+def report_key(session, identifier):
+    key = json.dumps([session.site, session.username, identifier], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def remember(session):

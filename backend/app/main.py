@@ -22,7 +22,8 @@ from zoneinfo import ZoneInfo
 from . import catalog
 from .foxhis import DEFAULT_SITE, Foxhis, FoxhisError
 from .runner import PROMPT, repository_root, run_codex, snapshot
-from .storage import Reports, data_directory, remember, remembered_password
+from .mysql_reports import MySQLReports
+from .storage import remember, remembered_password
 
 
 Identifier = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,20}$")]
@@ -74,20 +75,32 @@ class Lookup(BaseModel):
     version: str = Field(default="", max_length=100)
 
 
-def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
+def create_app(foxhis_factory=Foxhis, codex_runner=run_codex, *, report_store=None):
     sessions = {}
     keys = {}
     active_jobs = set()
     active_writes = set()
-    reports = Reports(reports_dir or data_directory())
+    reports = report_store
 
     @asynccontextmanager
     async def lifespan(_):
-        yield
-        for task in tuple(app.state.jobs):
-            task.cancel()
-        await asyncio.gather(*app.state.jobs, return_exceptions=True)
-        await asyncio.gather(*(session.client.aclose() for session in sessions.values()))
+        nonlocal reports
+        if report_store is None:
+            database_url = os.environ.get("WORKMATE_DATABASE_URL")
+            if not database_url:
+                raise RuntimeError("请配置 WORKMATE_DATABASE_URL，WorkMate 需要连接 MySQL。")
+            reports = MySQLReports(database_url)
+        try:
+            if report_store is None:
+                await asyncio.to_thread(reports.initialize)
+            yield
+        finally:
+            for task in tuple(app.state.jobs):
+                task.cancel()
+            await asyncio.gather(*app.state.jobs, return_exceptions=True)
+            await asyncio.gather(*(session.client.aclose() for session in sessions.values()))
+            if report_store is None:
+                await asyncio.to_thread(reports.close)
 
     app = FastAPI(title="WorkMate", lifespan=lifespan)
 
@@ -117,9 +130,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
             raise HTTPException(401, "请先连接 Foxhis。")
         return session
 
-    def queue_status(session, identifier, report=None, history=None):
-        report = report or reports.read(session, identifier)
-        history = history if history is not None else reports.read(session, identifier, history=True)
+    def queue_status(session, identifier, report, history):
         if history:
             latest = history[0]
             if latest.get("status") == "running":
@@ -168,13 +179,15 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
         token = secrets.token_urlsafe(32)
         sessions[token] = candidate
         response.set_cookie(COOKIE, token, httponly=True, samesite="strict")
-        return {"site": candidate.site, "items": decorate(candidate, items), "warning": warning}
+        return {"site": candidate.site, "items": await asyncio.to_thread(decorate, candidate, items), "warning": warning}
 
     def decorate(session, items):
         output = []
         for item in items:
             try:
-                progress = queue_status(session, item["id"])
+                identifier = item["id"]
+                progress = queue_status(session, identifier, reports.read(session, identifier),
+                                        reports.read(session, identifier, history=True))
             except (OSError, ValueError):
                 progress = "记录读取失败"
             output.append({**item, "progress": progress})
@@ -191,7 +204,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
 
     @app.post("/api/items")
     async def items(session=Depends(signed_in)):
-        return {"site": session.site, "items": decorate(session, await session.assigned())}
+        return {"site": session.site, "items": await asyncio.to_thread(decorate, session, await session.assigned())}
 
     @app.post("/api/statuses")
     async def statuses(session=Depends(signed_in)):
@@ -200,8 +213,8 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
     @app.post("/api/detail")
     async def detail(body: Ticket, session=Depends(signed_in)):
         issue = await session.detail(body.id)
-        report = reports.read(session, body.id)
-        history = reports.read(session, body.id, history=True)
+        report = await asyncio.to_thread(reports.read, session, body.id)
+        history = await asyncio.to_thread(reports.read, session, body.id, history=True)
         if (session.site, session.username, body.id) not in active_jobs:
             history = [{**item, "status": "interrupted"} if item.get("status") == "running" else item for item in history]
         return {**issue, "site": session.site, "report": report, "modifications": history,
@@ -249,7 +262,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
 
     @app.post("/api/{action}")
     async def execute(action: Literal["analyze", "follow-up", "modify"], body: Job, session=Depends(signed_in)):
-        previous = reports.read(session, body.id)
+        previous = await asyncio.to_thread(reports.read, session, body.id)
         modify = action == "modify"
         follow = action == "follow-up"
         if modify or follow:
@@ -270,12 +283,16 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
         job_key = (session.site, session.username, body.id)
         if job_key in active_jobs or directory in active_jobs:
             raise HTTPException(409, "此工单或仓库已有任务在运行。")
-        latest = reports.read(session, body.id)
-        if (modify or follow) and (not latest or latest.get("completedAt") != body.reportCompletedAt):
-            raise HTTPException(409, "报告已变化，请重新打开工单。")
+        active_jobs.update((job_key, directory))
+        try:
+            latest = await asyncio.to_thread(reports.read, session, body.id)
+            if (modify or follow) and (not latest or latest.get("completedAt") != body.reportCompletedAt):
+                raise HTTPException(409, "报告已变化，请重新打开工单。")
+        except (Exception, asyncio.CancelledError):
+            active_jobs.difference_update((job_key, directory))
+            raise
         previous = latest
         queue = asyncio.Queue()
-        active_jobs.update((job_key, directory))
 
         async def emit(kind, **details):
             await queue.put(json.dumps({"type": kind, **details}, ensure_ascii=False) + "\n")
@@ -294,7 +311,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                 return sorted(name for name in initial_files.keys() | final_files.keys()
                               if initial_files.get(name) != final_files.get(name))
             try:
-                history = reports.read(session, body.id, history=True)
+                history = await asyncio.to_thread(reports.read, session, body.id, history=True)
                 completed_thread = next((item.get("threadId") for item in history
                                          if item.get("repository") == str(directory) and item.get("threadId")), None)
                 original_thread = (previous or {}).get("threadId") if (previous or {}).get("repository") == str(directory) else None
@@ -304,7 +321,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                     entry = {"id": str(uuid.uuid4()), "status": "running", "files": [], "repository": str(directory),
                              "requirements": body.requirements, "startedAt": now(), "threadId": thread}
                     history.insert(0, entry)
-                    reports.write(session, body.id, history, history=True)
+                    await asyncio.to_thread(reports.write, session, body.id, history, history=True)
 
                 async def on_event(kind, **details):
                     if kind == "progress":
@@ -313,7 +330,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                             timeline.pop(1)
                     if kind == "thread" and entry:
                         entry["threadId"] = details["threadId"]
-                        reports.write(session, body.id, history, history=True)
+                        await asyncio.to_thread(reports.write, session, body.id, history, history=True)
                     await emit(kind, **details)
 
                 if modify:
@@ -353,7 +370,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                 if modify:
                     entry.update(result, status="completed", completedAt=now(), files=await changed_files())
                     entry["summary"] = entry.pop("markdown")
-                    reports.write(session, body.id, history, history=True)
+                    await asyncio.to_thread(reports.write, session, body.id, history, history=True)
                     await emit("result", modification=entry)
                 else:
                     questions = list((previous or {}).get("questions", []))
@@ -363,7 +380,7 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                     else:
                         report = {**result, "questions": questions, "completedAt": now(), "repository": str(directory),
                                   "timeline": timeline, "durationMs": int((monotonic() - started) * 1000)}
-                    reports.write(session, body.id, report)
+                    await asyncio.to_thread(reports.write, session, body.id, report)
                     await emit("result", report=report)
             except (Exception, asyncio.CancelledError) as error:
                 if entry:
@@ -372,7 +389,11 @@ def create_app(reports_dir=None, foxhis_factory=Foxhis, codex_runner=run_codex):
                     except (OSError, RuntimeError):
                         pass
                     entry.update(status="failed", error=str(error) or "服务已停止。", completedAt=now())
-                    reports.write(session, body.id, history, history=True)
+                    try:
+                        await asyncio.to_thread(reports.write, session, body.id, history, history=True)
+                    except Exception:
+                        await emit("error", message="执行中断，且未能保存修改失败记录。")
+                        return
                 await emit("error", message=str(error) or "服务已停止。")
             finally:
                 keys.pop(token, None)
