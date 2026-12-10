@@ -11,7 +11,7 @@ def main():
 
     @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False))
     async def find_interface(id: str = "", method: str = "", version: str = "") -> dict:
-        """按编号或实际调用方法和版本核对 SLIM 接口契约。"""
+        """在当前判断依赖接口字段、协议、版本或行为时，按编号或实际调用方法和版本核对契约。"""
         async with httpx.AsyncClient(timeout=35, trust_env=False) as client:
             response = await client.post(endpoint, headers={"Authorization": f"Bearer {token}"},
                                          json={"id": id, "method": method, "version": version})

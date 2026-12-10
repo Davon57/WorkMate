@@ -20,6 +20,30 @@ Pop-Location
 
 打开 http://127.0.0.1:62115/。开发前端时可以另外执行 `npm --prefix frontend run dev`，Vite 会转发 API 请求。可用 `WORKMATE_PORT` 修改正式运行端口。Vite 开发代理默认使用 62115。
 
+## 用户管理
+
+启动前将 `WORKMATE_ADMIN_USERNAME` 设置为初始管理员的 Foxhis 登录名。初始管理员默认使用 `https://pm.foxhis.com`，可用 `WORKMATE_ADMIN_SITE` 指定另一个 HTTPS 站点。未配置管理员时，可在配置后重启服务完成初始化。
+
+所有账号统一从首页使用 Foxhis 登录名和密码登录。管理员在「用户管理」中添加同站点账号、分配测试或开发角色，或停用账号。授权保存在 MySQL，初始管理员的身份由启动配置管理。修改账号授权后，该账号需要重新登录。
+
+测试账号登录后进入 `/qa`，可以选项目并提交文字或截图。开发账号进入工单工作台。后端验证角色后才允许访问开发及用户管理接口。WorkMate 的登录表单要求本次提供 Foxhis 密码。
+
+管理员在工单工作台的「测试项目」页面添加远端 Git 仓库、设置分支、测试连接及启停项目。配置保存在 MySQL，保存后无需重启。停用项目后，测试人员仍可查看已有对话。
+
+启动时可以通过 `WORKMATE_QA_PROJECTS` 导入初始项目。导入只添加缺少的项目，已存在的项目以数据库配置为准。已有的本机 Git 仓库绝对路径也可以通过此方式导入。
+
+```powershell
+$env:WORKMATE_QA_PROJECTS = '{"XMS-SLIM":{"url":"https://git.example.com/SLIM/MXMS.git","branch":"dev","username":"workmate-reader"}}'
+```
+
+远端地址使用可供 Git 拉取的 HTTP、HTTPS 或 SSH URL。远端须允许服务器访问，并为运行 WorkMate 的系统用户配置只读 Git 凭据。HTTP(S) 使用 Git 的凭据助手，可配置 `username` 选定账号。SSH 使用已设置的密钥和主机指纹。URL 和项目配置中不放密码。
+
+每次分析前，WorkMate 将远端指定分支浅同步到独立的 Git 缓存。缓存目录默认为 `~/.workmate/qa-repositories`，可用绝对路径 `WORKMATE_QA_CACHE_DIR` 覆盖。分析基于本次同步取得的 Git 提交，结果会附上提交号。远端同步失败时，页面提示管理员检查网络、凭据和分支。
+
+测试分析由服务端的 Codex CLI 运行，测试电脑只需要浏览器。WorkMate 将相关代码片段和截图提供给 Codex。该流程关闭命令执行，分析临时文件在结束后清理。未配置项目时页面显示空列表。
+
+分析完成后，咨询会话、问答和截图保存在 MySQL。测试人员可在侧边栏打开自己的会话并继续追问，其他账号无法访问其问答或截图。追问复用近期问答与近期截图，新截图优先。
+
 ## 迁移现有数据
 
 - 导入旧报告时默认从原位置读取。Windows 为 `D:/WorkMate/reports`，其他系统为 `~/.workmate/board-reports`。可用绝对路径 `WORKMATE_REPORTS_DIR` 覆盖。
@@ -32,7 +56,7 @@ Pop-Location
 
 ## MySQL 报告存储
 
-FastAPI 使用 SQLAlchemy 2.x 和 PyMySQL。请先在 MySQL 创建 UTF-8 数据库并给应用账户授予建表及读写权限。将部署环境的密钥 `WORKMATE_DATABASE_URL` 配置为 `mysql+pymysql://用户:密码@主机:3306/数据库`。连接串中的特殊字符需做 URL 编码。启动时会创建 `workmate_reports` 表。连接串缺失或 MySQL 不可用时，FastAPI 启动会失败。
+FastAPI 使用 SQLAlchemy 2.x 和 PyMySQL。请先在 MySQL 创建 UTF-8 数据库，并为应用账户授予该库的 `CREATE`、`INDEX`、`REFERENCES` 和读写权限。将部署环境的密钥 `WORKMATE_DATABASE_URL` 配置为 `mysql+pymysql://用户:密码@主机:3306/数据库`。连接串中的特殊字符需做 URL 编码。启动时会创建缺少的应用表。连接串缺失或 MySQL 不可用时，FastAPI 启动会失败。
 
 切换前，在 backend 目录使用同一个数据库配置执行：
 

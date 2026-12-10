@@ -45,6 +45,9 @@ def definition(page, site, number):
     def value(key):
         return " ".join(node.get_text(" ", strip=True) for node in values.get(key, []))
 
+    def notes(key):
+        return "\n".join(node.get_text(" ", strip=True) for node in values.get(key, []) if not node.select_one("tr"))
+
     if not all(value(key) for key in ("ID", "名称", "版本")):
         return None
     def fields(key):
@@ -58,24 +61,27 @@ def definition(page, site, number):
                                "type": cells[2], "description": cells[3], "example": cells[4] or None})
         return result
 
+    project_name = text(page, "#project-jump-box-current, .project-jump-box-current, .current-project, #header h1, h1")
     names = [node.get_text(" ", strip=True) for node in page.select("#project-jump-box-current, .project-jump-box-current, .current-project, h1")]
-    project = next((item for name in names for item in SLIM_PROJECTS if name.lower().replace(" ", "").endswith(item.lower())), "")
+    project = next((item for name in names for item in SLIM_PROJECTS if name.lower().replace(" ", "").endswith(item.lower())), project_name)
     return {
         "issueId": number, "url": f"{site}/issues/{number}", "status": text(page, ".status .value, td.status"),
         "project": project, "id": value("ID"), "name": value("名称"), "version": value("版本"),
+        "title": text(page, ".subject h3"),
         "implementationVersion": value("实现"), "description": value("描述"),
+        "requestNotes": notes("请求参数"), "responseNotes": notes("响应结果"),
         "requestFields": fields("请求参数"), "responseFields": fields("响应结果"),
     }
 
 
-async def find(foxhis, identifier="", method="", version=""):
+async def find(foxhis, identifier="", method="", version="", *, platform=None):
     normalized = normalize(method)
-    query = identifier or normalized.split(".")[-1]
+    query = identifier or (normalized if platform else normalized.split(".")[-1])
     if not query:
         raise ValueError("请输入接口编号或方法名。")
 
-    async def search(term):
-        result = await foxhis.html("/search", {"q": term, "scope": "", "all_words": "1"})
+    async def search(term, path="/search"):
+        result = await foxhis.html(path, {"q": term, "scope": "", "all_words": "1", "issues": "1"})
         numbers = list(dict.fromkeys(
             match[1] for link in result.select("a[href^='/issues/']")
             if (match := re.fullmatch(r"/issues/(\d+)(?:[?#].*)?", link["href"]))
@@ -84,10 +90,16 @@ async def find(foxhis, identifier="", method="", version=""):
         pages = await asyncio.gather(*(foxhis.html(f"/issues/{number}") for number in numbers))
         return filter(None, (definition(page, foxhis.site, number) for page, number in zip(pages, numbers)))
 
+    def in_scope(item):
+        if platform:
+            is_mxop = bool(re.search("mxop", f'{item["project"]} {item["name"]}', re.I))
+            return is_mxop == (platform == "mxop")
+        return item["project"] in SLIM_PROJECTS
+
     def select(items):
         return [
             item for item in items
-            if item["project"] in SLIM_PROJECTS and (
+            if in_scope(item) and (
                 item["id"].lower() == identifier.lower() if identifier else (
                     normalize(item["name"]) == normalized if "." in normalized
                     else normalize(item["name"]).split(".")[-1] == normalized
@@ -97,9 +109,13 @@ async def find(foxhis, identifier="", method="", version=""):
 
     searched = [query]
     candidates = select(await search(query))
-    if not identifier and "." in normalized and not any(not version or item["version"] == version for item in candidates):
-        searched.append(normalized)
-        candidates.extend(select(await search(normalized)))
+    if platform == "xop" and not any(not version or item["version"] == version for item in candidates):
+        candidates.extend(select(await search(query, "/projects/xms-xop/search")))
+        candidates = list({item["issueId"]: item for item in candidates}.values())
+    fallback = normalized.split(".")[-1] if platform else normalized
+    if not identifier and fallback != query and not any(not version or item["version"] == version for item in candidates):
+        searched.append(fallback)
+        candidates.extend(select(await search(fallback)))
         candidates = list({item["issueId"]: item for item in candidates}.values())
     versioned = [item for item in candidates if version and item["version"] == version]
     matches = [item for item in versioned if "." not in normalized or normalize(item["name"]) == normalized]

@@ -71,6 +71,8 @@ class Foxhis:
         if token := field(parse(page.text), "authenticity_token"):
             data["authenticity_token"] = token
         result = await self.client.post("/login", data=data)
+        if result.is_server_error:
+            result.raise_for_status()
         if result.is_redirect and result.headers.get("location") and not login_redirect(result):
             return
         if result.is_success and not re.search("登录名|Sign in with SSO", result.text):
@@ -103,10 +105,15 @@ class Foxhis:
                 return list(dict.fromkeys(row[0] for row in json.loads(match[1]).get("status_id", {}).get("values", [])))
         return []
 
-    async def assigned(self):
+    async def account(self):
         account = await self.html("/my/account")
         profile = account.select_one("#loggedas a[href^='/users/']")
-        user = profile["href"].split("/")[-1] if profile else "me"
+        if not profile:
+            raise FoxhisError("无法确认 Foxhis 登录状态。")
+        return profile["href"].split("/")[-1]
+
+    async def assigned(self):
+        user = await self.account()
         columns = ["project", "tracker", "status", "subject", "parent", "author", "start_date", "updated_on"]
         filters = ["status_id", "assigned_to_id", "project.status"]
         params = [
@@ -156,12 +163,16 @@ class Foxhis:
         comments = []
         for journal in page.select(".journal"):
             notes = journal.select_one(".wiki")
-            content = notes.get_text("\n", strip=True) if notes else ""
-            if not content:
-                content = "\n".join(node.get_text(" ", strip=True) for node in journal.select(".details li"))
+            details = journal.select_one(".journal-details, .details")
+            changes = (details.select("li") or [details]) if details else []
+            content = "\n".join(filter(None, [
+                notes.get_text("\n", strip=True) if notes else "",
+                *(node.get_text(" ", strip=True) for node in changes),
+            ]))
             if content:
-                time = journal.select_one("h4 a[title], h4 time")
-                comments.append({"author": text(journal, "h4 a[href^='/users/']", "Foxhis 记录"),
+                heading = journal.select_one("h3, h4") or journal
+                time = heading.select_one("a[title]:not([href^='/users/']), time")
+                comments.append({"author": text(heading, "a[href^='/users/']", "Foxhis 记录"),
                                  "content": content, "createdAt": time.get("title", time.get_text(strip=True)) if time else ""})
         description = page.select_one(".description .wiki")
         created = page.select_one("p.author a[title], p.author time")
@@ -180,9 +191,10 @@ class Foxhis:
         if not any(item["url"] == url for item in issue["attachments"]):
             raise FoxhisError("附件不属于该工单。")
         path = urlsplit(url).path
-        if not re.match(r"^/attachments/(download/)?\d+", path):
+        attachment = re.fullmatch(r"/attachments/(?:download/)?(\d+)(?:/[^/]+)?/?", path)
+        if not attachment:
             raise FoxhisError("附件路径无效。")
-        async with self.client.stream("GET", path) as response:
+        async with self.client.stream("GET", f"/attachments/download/{attachment[1]}") as response:
             response.raise_for_status()
             data = bytearray()
             async for chunk in response.aiter_bytes():

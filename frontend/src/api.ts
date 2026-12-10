@@ -9,14 +9,21 @@ export type WorkItem = {
   updatedAt?: string
 }
 
-export type Report = {
+export type ExecutionStep = { message: string; elapsedMs: number; detail?: string; outcome?: "ok" | "warning" | "no_match" }
+
+export type AnalysisRecord = {
   markdown: string
   repository: string
   completedAt: string
   model?: string
-  timeline?: { message: string; elapsedMs: number }[]
+  timeline?: ExecutionStep[]
   durationMs?: number
   threadId?: string
+  question?: string
+}
+
+export type Report = AnalysisRecord & {
+  analyses?: AnalysisRecord[]
   questions?: { question: string; answer: string; answeredAt: string }[]
 }
 
@@ -28,7 +35,10 @@ export type Modification = {
   error?: string
   files?: string[]
   completedAt?: string
+  startedAt?: string
   threadId?: string
+  timeline?: ExecutionStep[]
+  durationMs?: number
 }
 
 export type Detail = WorkItem & {
@@ -41,7 +51,9 @@ export type Detail = WorkItem & {
   modifications: Modification[]
 }
 
-export type Queue = { site: string; items: WorkItem[]; warning?: string }
+export type Role = "admin" | "developer" | "qa"
+export type Session = { site: string; username: string; role: Role }
+export type Queue = Pick<Session, "site" | "role"> & { items: WorkItem[] }
 export type Job = "analyze" | "follow-up" | "modify"
 
 async function request(endpoint: string, body: object): Promise<Response> {
@@ -65,7 +77,7 @@ export async function api<T>(endpoint: string, payload = {}): Promise<T> {
 export async function runJob(
   action: Job,
   payload: object,
-  onEvent: (event: { type: string; message?: string; threadId?: string }) => void,
+  onEvent: (event: { type: string; threadId?: string; report?: Report } & Partial<ExecutionStep>) => void,
 ) {
   const response = await request(action, payload)
   if (!response.body) throw new Error("服务未返回执行进度。")
